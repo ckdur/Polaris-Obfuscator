@@ -10,6 +10,8 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -26,7 +28,75 @@ using namespace llvm;
 
 #define DEBUG_TYPE "x86-obfuscation"
 
+// ntdec (polaris-x86-32-backend.patch): which functions get the backend
+// obfuscation, and a seed that follows -polaris-seed.
+static cl::opt<std::string> PolarisBackend(
+    "polaris-backend", cl::init("marked"), cl::Hidden,
+    cl::desc("X86 backend obfuscation (junk code, call/ret islands): marked "
+             "(asm(\"backend-obfu\") in the function or a 'backendobfu' "
+             "annotation), all (every function), off"));
+static cl::opt<bool> PolarisBackendReport(
+    "polaris-backend-report", cl::init(false), cl::Hidden,
+    cl::desc("Print one line per function the X86 backend obfuscation "
+             "changed"));
+
 namespace {
+
+// -polaris-seed lives in the Obfuscation library (polaris-seed.patch); read
+// it through the option registry so this target library needs no new link
+// dependency.  0 or absent: time based, as upstream.
+unsigned backendSeed(const Function &F) {
+  unsigned S = 0;
+  auto &Opts = cl::getRegisteredOptions();
+  auto It = Opts.find("polaris-seed");
+  if (It != Opts.end())
+    S = static_cast<cl::opt<unsigned> *>(It->second)->getValue();
+  if (!S)
+    return (unsigned)time(0);
+  uint32_t H = 2166136261u; // FNV-1a of the name: per function, order free
+  for (unsigned char C : F.getName()) {
+    H ^= C;
+    H *= 16777619u;
+  }
+  return S ^ H ^ 0x6b43a9b5u;
+}
+
+bool hasBackendAnnotation(const Function &F) {
+  const Module *M = F.getParent();
+  const GlobalVariable *GA =
+      M ? M->getGlobalVariable("llvm.global.annotations") : nullptr;
+  if (!GA || !GA->hasInitializer())
+    return false;
+  const auto *CA = dyn_cast<ConstantArray>(GA->getInitializer());
+  if (!CA)
+    return false;
+  for (const Use &U : CA->operands()) {
+    const auto *CS = dyn_cast<ConstantStruct>(U.get());
+    if (!CS || CS->getNumOperands() < 2 ||
+        CS->getOperand(0)->stripPointerCasts() != &F)
+      continue;
+    const auto *GS =
+        dyn_cast<GlobalVariable>(CS->getOperand(1)->stripPointerCasts());
+    if (!GS || !GS->hasInitializer())
+      continue;
+    const auto *D = dyn_cast<ConstantDataSequential>(GS->getInitializer());
+    if (D && D->isString() &&
+        D->getAsString().lower().find("backendobfu") != std::string::npos)
+      return true;
+  }
+  return false;
+}
+
+// 32-bit: an immediate of Bits width, sign-extended (in range for -S output).
+int64_t normImm(uint64_t V, unsigned Bits) {
+  if (Bits >= 64)
+    return (int64_t)V;
+  uint64_t M = (1ull << Bits) - 1;
+  V &= M;
+  if (V >> (Bits - 1))
+    V |= ~M;
+  return (int64_t)V;
+}
 
 struct ObfuscateInstrInfo {
   MachineInstr *RawInst;
@@ -120,11 +190,35 @@ public:
 
   void processCSR(MachineFunction &MF, std::vector<MachineInstr *> &Rets);
 
+  // i386 (ntdec): may MI run inside a call/ret island, where ESP is lower?
+  bool bodyEligible32(MachineInstr &MI);
+
 private:
   MachineRegisterInfo *MRI = nullptr;
   const X86InstrInfo *TII = nullptr;
   const TargetRegisterInfo *TRI = nullptr;
   MachineFrameInfo *MFI = nullptr;
+  // false: i386 code (32-bit opcodes, ESP, no red zone, pristine
+  // callee-saved registers kept live)
+  bool Is64 = true;
+  unsigned NSplits = 0;
+
+  // i386: EAX, ECX, EDX and their parts, and EBX, ESI, EDI; liveness with
+  // pristines (LivePhysRegs::addLiveOuts) keeps the callee-saved ones the
+  // function does not save out of reach.  EBP and ESP never.
+  const std::vector<MCPhysReg> RegList32 = {
+      X86::AL, X86::AX, X86::EAX, X86::CL, X86::CX,  X86::ECX,
+      X86::DL, X86::DX, X86::EDX, X86::BL, X86::BX,  X86::EBX,
+      X86::SI, X86::ESI, X86::DI, X86::EDI};
+  const std::vector<MCPhysReg> RegList64 = {
+      X86::AL,   X86::AX,   X86::EAX,  X86::RAX,  X86::CL,
+      X86::CX,   X86::ECX,  X86::RCX,  X86::DL,   X86::DX,
+      X86::EDX,  X86::RDX,  X86::SIL,  X86::SI,   X86::ESI,
+      X86::RSI,  X86::DIL,  X86::DI,   X86::EDI,  X86::RDI,
+      X86::R8B,  X86::R8W,  X86::R8D,  X86::R8,   X86::R9B,
+      X86::R9W,  X86::R9D,  X86::R9,   X86::R10B, X86::R10W,
+      X86::R10D, X86::R10,  X86::R11B, X86::R11W, X86::R11D,
+      X86::R11};
 
   std::vector<MCPhysReg> RegList = {
       X86::AL,   X86::AX,   X86::EAX,  X86::RAX,  /*X86::BL,   X86::BX,
@@ -220,6 +314,45 @@ bool X86RubbishCodePass::replaceMOVri(ObfuscateInstrInfo &OI, uint64_t Value,
     C = 0;
   }
   unsigned SizeInBits = getRegisterSize(ResultReg);
+  if (!Is64) {
+    // i386: same sequence, immediates in range for their width
+    unsigned MovOp, Op;
+    uint64_t MaskA = (uint64_t)rand(), MaskB;
+    if (SizeInBits == 8) {
+      MovOp = X86::MOV8ri;
+      const unsigned Ops[3] = {X86::ADD8ri, X86::SUB8ri, X86::XOR8ri};
+      Op = Ops[C];
+    } else if (SizeInBits == 16) {
+      MovOp = X86::MOV16ri;
+      const unsigned Ops[3] = {X86::ADD16ri, X86::SUB16ri, X86::XOR16ri};
+      Op = Ops[C];
+    } else if (SizeInBits == 32) {
+      MovOp = X86::MOV32ri;
+      const unsigned Ops[3] = {X86::ADD32ri, X86::SUB32ri, X86::XOR32ri};
+      Op = Ops[C];
+    } else {
+      return false;
+    }
+    if (C == 2) { // xor
+      MaskB = MaskA ^ Value;
+      if (rand() % 2)
+        std::swap(MaskA, MaskB);
+    } else if (C == 0) { // add
+      MaskB = Value - MaskA;
+      if (rand() % 2)
+        std::swap(MaskA, MaskB);
+    } else { // sub
+      MaskB = MaskA - Value;
+    }
+    BuildMI(*MBB, *MI, MI->getDebugLoc(), TII->get(MovOp))
+        .addReg(ResultReg, RegState::Define)
+        .addImm(normImm(MaskA, SizeInBits));
+    BuildMI(*MBB, *MI, MI->getDebugLoc(), TII->get(Op))
+        .addDef(ResultReg)
+        .addReg(ResultReg)
+        .addImm(normImm(MaskB, SizeInBits));
+    return true;
+  }
   unsigned MovOp, AddOp, SubOp, XorOp;
   uint64_t MaskA = 0;
   if (SizeInBits == 8) {
@@ -292,6 +425,70 @@ void X86RubbishCodePass::replaceMemInst(ObfuscateInstrInfo &OI,
 
   if (MI->getOperand(4 + OperandIndex).getReg() != X86::NoRegister ||
       !OI.EFlagsAvailable) {
+    return;
+  }
+  if (!Is64) {
+    // i386: [base + scale*index + disp] -> tmp = index*scale + m + base +
+    // disp; [tmp - m].  Two free 32-bit registers, flags free.
+    std::vector<MCPhysReg> T;
+    MCPhysReg Base = MI->getOperand(0 + OperandIndex).getReg();
+    MCPhysReg Index = MI->getOperand(2 + OperandIndex).getReg();
+    int64_t Scale = MI->getOperand(1 + OperandIndex).getImm();
+    int64_t Disp = MI->getOperand(3 + OperandIndex).getImm();
+    if (Base == X86::NoRegister || getRegisterSize(Base) != 32 ||
+        (Index != X86::NoRegister && getRegisterSize(Index) != 32) ||
+        (Scale != 1 && Scale != 2 && Scale != 4 && Scale != 8) ||
+        !getRegistersBySize(32, OI.AvailableRegs, 2, T))
+      return;
+    const DebugLoc &DL = MI->getDebugLoc();
+    int64_t Mask = rand() % 100;
+    if (rand() % 2)
+      Mask = -Mask;
+    if (Index != X86::NoRegister) {
+      BuildMI(*MBB, *MI, DL, TII->get(X86::MOV32rr), T[0]).addReg(Index);
+      if (Scale > 1)
+        BuildMI(*MBB, *MI, DL, TII->get(X86::SHL32ri), T[0])
+            .addReg(T[0])
+            .addImm(Scale == 2 ? 1 : Scale == 4 ? 2 : 3);
+    } else if (rand() % 2) {
+      BuildMI(*MBB, *MI, DL, TII->get(X86::MOV32ri), T[0]).addImm(0);
+    } else {
+      BuildMI(*MBB, *MI, DL, TII->get(X86::XOR32rr), T[0])
+          .addReg(T[0], RegState::Undef)
+          .addReg(T[0], RegState::Undef);
+    }
+    if (Mask > 0)
+      BuildMI(*MBB, *MI, DL, TII->get(X86::ADD32ri8), T[0])
+          .addReg(T[0])
+          .addImm(Mask);
+    else
+      BuildMI(*MBB, *MI, DL, TII->get(X86::SUB32ri8), T[0])
+          .addReg(T[0])
+          .addImm(-Mask);
+    BuildMI(*MBB, *MI, DL, TII->get(X86::MOV32rr), T[1]).addReg(Base);
+    if (rand() % 2) {
+      BuildMI(*MBB, *MI, DL, TII->get(X86::NEG32r), T[1]).addReg(T[1]);
+      BuildMI(*MBB, *MI, DL, TII->get(X86::SUB32rr), T[0])
+          .addReg(T[0])
+          .addReg(T[1]);
+    } else {
+      BuildMI(*MBB, *MI, DL, TII->get(X86::ADD32rr), T[0])
+          .addReg(T[0])
+          .addReg(T[1]);
+    }
+    int32_t D32 = (int32_t)Disp;
+    if (D32 >= -128 && D32 <= 127)
+      BuildMI(*MBB, *MI, DL, TII->get(X86::ADD32ri8), T[0])
+          .addReg(T[0])
+          .addImm(D32);
+    else
+      BuildMI(*MBB, *MI, DL, TII->get(X86::ADD32ri), T[0])
+          .addReg(T[0])
+          .addImm(D32);
+    MI->getOperand(0 + OperandIndex).setReg(T[0]);
+    MI->getOperand(1 + OperandIndex).setImm(1);
+    MI->getOperand(2 + OperandIndex).setReg(X86::NoRegister);
+    MI->getOperand(3 + OperandIndex).setImm(-Mask);
     return;
   }
   std::vector<MCPhysReg> TempRegs;
@@ -407,6 +604,26 @@ void X86RubbishCodePass::replaceInstruction(ObfuscateInstrInfo &OI) {
         X86::MOVZX64rm8, X86::MOVSX16rm16, X86::MOVSX16rm8, X86::MOVSX32rm16,
         X86::MOVSX32rm8, X86::MOVSX64rm16, X86::MOVSX64rm8, X86::MOV64rm}}};
   switch (Opcode) {
+  case X86::PUSH32r:
+    // i386 (ntdec): push r -> sub/lea esp, 4; mov [esp], r.  ESP first: no
+    // red zone, a signal could land on anything stored below ESP.
+    Reg = MI->getOperand(0).getReg();
+    if (Is64 || TRI->regsOverlap(Reg, X86::ESP))
+      break;
+    if (rand() % 2)
+      BuildMI(*MBB, *MI, MI->getDebugLoc(), TII->get(X86::SUB32ri8), X86::ESP)
+          .addReg(X86::ESP)
+          .addImm(4);
+    else
+      addRegOffset(BuildMI(*MBB, *MI, MI->getDebugLoc(),
+                           TII->get(X86::LEA32r), X86::ESP),
+                   X86::ESP, false, -4);
+    addRegOffset(
+        BuildMI(*MBB, *MI, MI->getDebugLoc(), TII->get(X86::MOV32mr)),
+        X86::ESP, false, 0)
+        .addReg(Reg);
+    MI->eraseFromParent();
+    return;
   case X86::PUSH64r:
     Reg = MI->getOperand(0).getReg();
 
@@ -436,14 +653,19 @@ void X86RubbishCodePass::replaceInstruction(ObfuscateInstrInfo &OI) {
       }
     }
     MI->eraseFromParent();
-    break;
+    return; // (upstream: break, then read the erased MI's opcode below)
   case X86::MOV8ri:
   case X86::MOV16ri:
   case X86::MOV32ri:
+    // ntdec: only a plain immediate; non-PIC code has MOV32ri with a global
+    // or a symbol here, whose getImm() is not the value
+    if (!MI->getOperand(1).isImm())
+      break;
     Reg = MI->getOperand(0).getReg();
     Imm = MI->getOperand(1).getImm();
     if (replaceMOVri(OI, Imm, Reg)) {
       MI->eraseFromParent();
+      return;
     }
 
     break;
@@ -456,6 +678,7 @@ void X86RubbishCodePass::replaceInstruction(ObfuscateInstrInfo &OI) {
     FromReg = MI->getOperand(1).getReg();
     if (replaceMOVrr(OI, FromReg, ToReg)) {
       MI->eraseFromParent();
+      return;
     }
 
     break;
@@ -544,18 +767,26 @@ bool X86RubbishCodePass::buildMIWrapper(unsigned Opcode,
     if (Reg0 == X86::NoRegister) {
       return false;
     }
+    int64_t Imm = rand();
+    if (!Is64) {
+      // i386: in range for the operand (shift counts 0..31)
+      bool Shift = Opcode == X86::SHL8ri || Opcode == X86::SHL16ri ||
+                   Opcode == X86::SHL32ri || Opcode == X86::SHR8ri ||
+                   Opcode == X86::SHR16ri || Opcode == X86::SHR32ri;
+      Imm = Shift ? (Imm & 31) : normImm((uint64_t)Imm, Bits);
+    }
     if (DefFlag) {
       Gen = BuildMI(*MBB, *Ptr, Ptr->getDebugLoc(), TII->get(Opcode))
                 .addDef(Reg0)
                 .addReg(Reg0)
-                .addImm(rand())
+                .addImm(Imm)
                 .getInstr();
       // Gen->print(llvm::errs());
       return true;
     } else {
       Gen = BuildMI(*MBB, *Ptr, Ptr->getDebugLoc(), TII->get(Opcode))
                 .addReg(Reg0)
-                .addImm(rand())
+                .addImm(Imm)
                 .getInstr();
       // Gen->print(llvm::errs());
       return true;
@@ -570,10 +801,14 @@ bool X86RubbishCodePass::buildMIWrapper(unsigned Opcode,
     }
     if (StackSize == 0)
       StackSize = 1;
+    // i386: read at most 64 bytes above ESP (the return address and the
+    // caller's frame at entry, which are always mapped)
+    if (!Is64 && StackSize > 64)
+      StackSize = 64;
     int64_t Offset = rand() % StackSize; // ???
     Offset &= 0xfffffffffffffffe;
     Gen = BuildMI(*MBB, *Ptr, Ptr->getDebugLoc(), TII->get(Opcode))
-              .addReg(X86::RSP)
+              .addReg(Is64 ? X86::RSP : X86::ESP)
               .addImm(1)
               .addReg(X86::NoRegister)
               .addImm(Offset)
@@ -591,13 +826,15 @@ bool X86RubbishCodePass::buildMIWrapper(unsigned Opcode,
     }
     if (StackSize == 0)
       StackSize = 1;
+    if (!Is64 && StackSize > 64)
+      StackSize = 64;
     int64_t Offset = rand() % StackSize;
     Offset &= 0xfffffffffffffffe;
     if (DefFlag) {
       Gen = BuildMI(*MBB, *Ptr, Ptr->getDebugLoc(), TII->get(Opcode))
                 .addDef(Reg0)
                 .addReg(Reg0)
-                .addReg(X86::RSP)
+                .addReg(Is64 ? X86::RSP : X86::ESP)
                 .addImm(1)
                 .addReg(X86::NoRegister)
                 .addImm(Offset)
@@ -608,7 +845,7 @@ bool X86RubbishCodePass::buildMIWrapper(unsigned Opcode,
     } else {
       Gen = BuildMI(*MBB, *Ptr, Ptr->getDebugLoc(), TII->get(Opcode))
                 .addReg(Reg0)
-                .addReg(X86::RSP)
+                .addReg(Is64 ? X86::RSP : X86::ESP)
                 .addImm(1)
                 .addReg(X86::NoRegister)
                 .addImm(Offset)
@@ -692,7 +929,9 @@ X86RubbishCodePass::splitBasicBlock(MachineBasicBlock *MBB,
                                     std::vector<MachineInstr *> &FixPoint) {
 
   if (Header->getParent() != MBB || Header->getParent() != Tail->getParent()) {
-    printf("Split point not in the same basic block.\n");
+    // (an earlier island was placed inside this run; i386: silently skipped)
+    if (Is64)
+      printf("Split point not in the same basic block.\n");
     return nullptr;
   }
   MachineBasicBlock::iterator SplitPoint(Header);
@@ -706,7 +945,8 @@ X86RubbishCodePass::splitBasicBlock(MachineBasicBlock *MBB,
     SplitPoint++;
   }
   if (!Available || ++EndPoint == MBB->end()) {
-    printf("Invalid split point\n");
+    if (Is64)
+      printf("Invalid split point\n");
     return nullptr;
   }
   MachineInstr *Point1 = Header, *Point2 = Tail;
@@ -726,6 +966,50 @@ X86RubbishCodePass::splitBasicBlock(MachineBasicBlock *MBB,
   if (rand() % 10 > 11) {
     BuildMI(*MBB, MBB->end(), nullptr, TII->get(X86::JMP_4)).addMBB(Body);
     BuildMI(*Body, Body->end(), nullptr, TII->get(X86::JMP_4)).addMBB(End);
+  } else if (!Is64) {
+    // i386 (ntdec):   sub esp, D; call Body; <junk bytes>; add esp, D
+    //          Body:  add dword [esp], <junk size>; ...; ret
+    // No red zone to protect: D (4..64) only moves the frame, so the
+    // instructions moved into Body that address [esp + disp] get
+    // disp + D + 4 (bodyEligible32 let only such ESP uses in).
+    unsigned Delta = 4 * (rand() % 16 + 1);
+    for (MachineInstr &BI : *Body) {
+      int MemNo = X86II::getMemoryOperandNo(BI.getDesc().TSFlags);
+      if (MemNo < 0)
+        continue;
+      MemNo += X86II::getOperandBias(BI.getDesc());
+      MachineOperand &BaseMO = BI.getOperand(MemNo + X86::AddrBaseReg);
+      if (BaseMO.isReg() && BaseMO.getReg() == X86::ESP) {
+        MachineOperand &DispMO = BI.getOperand(MemNo + X86::AddrDisp);
+        DispMO.setImm(DispMO.getImm() + Delta + 4);
+      }
+    }
+    FixPoint.push_back(
+        BuildMI(*MBB, MBB->end(), nullptr, TII->get(X86::SUB32ri8), X86::ESP)
+            .addReg(X86::ESP)
+            .addImm(Delta)
+            .getInstr());
+    FixPoint.push_back(
+        BuildMI(*MBB, MBB->end(), nullptr, TII->get(X86::CALLpcrel32))
+            .addMBB(Body)
+            .getInstr());
+    MachineInstr *MI = &*End->begin();
+    unsigned RubbishSize = rand() % 30 + 20;
+    addRegOffset(BuildMI(*Body, Body->begin(), nullptr,
+                         TII->get(X86::ADD32mi8)),
+                 X86::ESP, false, 0)
+        .addImm(RubbishSize);
+    BuildMI(*Body, Body->end(), nullptr, TII->get(X86::RET32));
+    std::vector<unsigned char> RandBytes;
+    for (unsigned i = 0; i < RubbishSize; i++)
+      RandBytes.push_back(rand() & 0xff);
+    FixPoint.push_back(insertDirtyBytes(MI, RandBytes));
+    FixPoint.push_back(
+        BuildMI(*End, MI, nullptr, TII->get(X86::ADD32ri8), X86::ESP)
+            .addReg(X86::ESP)
+            .addImm(Delta)
+            .getInstr());
+    NSplits++;
   } else {
     uint64_t StackSize = MFI->estimateStackSize(*MF);
     MachineInstr *StackPush =
@@ -880,10 +1164,13 @@ void X86RubbishCodePass::obfuscateControlFlow(MachineFunction &MF) {
         std::vector<MachineInstr *>::iterator TempIter = Iter;
         ++TempIter;
         ObfuscateInstrInfo *OI = findObfuscateInfo(*TempIter, OIs);
-        if ((*Iter)->readsRegister(X86::RSP, TRI) ||
-            (*Iter)->killsRegister(X86::RSP, TRI) ||
-            (*Iter)->definesRegister(X86::RSP, TRI) ||
-            (*Iter)->modifiesRegister(X86::RSP, TRI) || !OI->EFlagsAvailable) {
+        bool Ineligible =
+            Is64 ? ((*Iter)->readsRegister(X86::RSP, TRI) ||
+                    (*Iter)->killsRegister(X86::RSP, TRI) ||
+                    (*Iter)->definesRegister(X86::RSP, TRI) ||
+                    (*Iter)->modifiesRegister(X86::RSP, TRI))
+                 : !bodyEligible32(**Iter);
+        if (Ineligible || !OI || !OI->EFlagsAvailable) {
           Reset = 1;
         } else {
           if (Reset) {
@@ -943,6 +1230,10 @@ void X86RubbishCodePass::obfuscateControlFlow(MachineFunction &MF) {
                 continue;
               }
               if (InsertPos <= 0) {
+                // i386 (ntdec): never between two terminators (the CFG would
+                // lose the first one's target)
+                if (!Is64 && MI.isTerminator())
+                  break;
                 MachineBasicBlock *InsertBefore =
                     InsertInto->splitAt(MI, true, nullptr);
                 BuildMI(*InsertInto, InsertInto->end(), nullptr,
@@ -960,6 +1251,34 @@ void X86RubbishCodePass::obfuscateControlFlow(MachineFunction &MF) {
   for (MachineInstr *Nop : Nops) {
     Nop->eraseFromParent();
   }
+}
+bool X86RubbishCodePass::bodyEligible32(MachineInstr &MI) {
+  // Runs between "call Body" and "ret" with ESP lowered by D + 4: no control
+  // flow, no stack pointer change, no CFI/labels/inline asm/side effects, and
+  // ESP only as the base of a memory operand with a plain displacement (it
+  // is rebased).
+  if (MI.isTerminator() || MI.isCall() || MI.isReturn() || MI.isBranch() ||
+      MI.isBarrier() || MI.isInlineAsm() || MI.isCFIInstruction() ||
+      MI.isLabel() || MI.isPosition() || MI.hasUnmodeledSideEffects() ||
+      (MI.isPseudo() && !MI.isMetaInstruction()) ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) ||
+      MI.modifiesRegister(X86::ESP, TRI))
+    return false;
+  int MemNo = X86II::getMemoryOperandNo(MI.getDesc().TSFlags);
+  if (MemNo >= 0)
+    MemNo += X86II::getOperandBias(MI.getDesc());
+  for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
+    const MachineOperand &MO = MI.getOperand(I);
+    if (!MO.isReg() || !MO.getReg() || !TRI->regsOverlap(MO.getReg(), X86::ESP))
+      continue;
+    if (MO.isImplicit() || MemNo < 0 || I != (unsigned)MemNo + X86::AddrBaseReg ||
+        MO.getReg() != X86::ESP || MO.isDef())
+      return false;
+    if (!MI.getOperand(MemNo + X86::AddrDisp).isImm())
+      return false;
+  }
+  return true;
 }
 void X86RubbishCodePass::generateRubbishCode(ObfuscateInstrInfo &OI,
                                              bool HasMemOperand) {
@@ -1023,6 +1342,31 @@ void X86RubbishCodePass::generateRubbishCode(ObfuscateInstrInfo &OI,
     for (auto Iter = MemOpcodes.begin(); Iter != MemOpcodes.end(); Iter++) {
       Opcodes.push_back(*Iter);
     }
+  }
+  if (!Is64) {
+    // i386 (ntdec): no 64-bit forms, no MOVSXD (0x63 is ARPL here), no
+    // RDRAND (cabinet CPUs: i686 only), no STD/CLD (DF is not tracked as
+    // EFLAGS here; leave it alone), no movsww/movzww (disassembler-only
+    // forms: -S output would not assemble).
+    static const std::vector<unsigned> Drop = {
+        X86::ADD64rr,    X86::ADC64rr,    X86::SUB64rr,    X86::SBB64rr,
+        X86::OR64rr,     X86::XOR64rr,    X86::AND64rr,    X86::TEST64rr,
+        X86::CMP64rr,    X86::TEST64ri32, X86::CMP64ri32,  X86::ADD64ri32,
+        X86::ADC64ri32,  X86::SUB64ri32,  X86::SBB64ri32,  X86::OR64ri32,
+        X86::XOR64ri32,  X86::AND64ri32,  X86::SHL64ri,    X86::SHR64ri,
+        X86::MOV64rr,    X86::MOV64ri32,  X86::MOVSX32rr32, X86::LEA64r,
+        X86::INC64r,     X86::DEC64r,     X86::RDRAND16r,  X86::RDRAND32r,
+        X86::RDRAND64r,  X86::IMUL64r,    X86::NOT64r,     X86::NEG64r,
+        X86::ADD64rm,    X86::ADC64rm,    X86::SUB64rm,    X86::SBB64rm,
+        X86::OR64rm,     X86::XOR64rm,    X86::AND64rm,    X86::MOV64rm,
+        X86::TEST64mr,   X86::CMP64mr,    X86::STD,        X86::CLD,
+        X86::MOVSX16rr16, X86::MOVZX16rr16};
+    Opcodes.erase(std::remove_if(Opcodes.begin(), Opcodes.end(),
+                                 [](unsigned Op) {
+                                   return std::find(Drop.begin(), Drop.end(),
+                                                    Op) != Drop.end();
+                                 }),
+                  Opcodes.end());
   }
   uint64_t Index = (((uint64_t)rand()) << 32) | ((uint64_t)rand());
 
@@ -1426,7 +1770,12 @@ void X86RubbishCodePass::generateObfuscateInfo(
   LivePhysRegs LiveRegs;
   MachineFunction *MF = MBB.getParent();
   LiveRegs.init(*MF->getSubtarget().getRegisterInfo());
-  LiveRegs.addLiveOutsNoPristines(MBB);
+  // i386 (ntdec): with pristines, so EBX/ESI/EDI count as live wherever the
+  // function did not save them (the 64-bit list holds no callee-saved one)
+  if (Is64)
+    LiveRegs.addLiveOutsNoPristines(MBB);
+  else
+    LiveRegs.addLiveOuts(MBB);
   for (auto I = MBB.rbegin(), E = MBB.rend(); I != E; ++I) {
     ObfuscateInstrInfo Info;
     MachineInstr *Instr = &*I;
@@ -1522,10 +1871,9 @@ void X86RubbishCodePass::processCSR(MachineFunction &MF,
   }
 }
 bool X86RubbishCodePass::runOnMachineFunction(MachineFunction &MF) {
-  srand(time(0));
-  if (!MF.getSubtarget<X86Subtarget>().is64Bit()) {
-    return false;
-  }
+  // ntdec: seeded from -polaris-seed (per function name), time() without it
+  srand(backendSeed(MF.getFunction()));
+  Is64 = MF.getSubtarget<X86Subtarget>().is64Bit();
 
   MRI = &MF.getRegInfo();
   TII = MF.getSubtarget<X86Subtarget>().getInstrInfo();
@@ -1533,7 +1881,53 @@ bool X86RubbishCodePass::runOnMachineFunction(MachineFunction &MF) {
   MFI = &MF.getFrameInfo();
 
   ObfuscateOption OO;
-  if (checkShouldProcess(MF, OO)) {
+  // always: the asm("backend-obfu") marks must never reach the assembler
+  bool Marked = checkShouldProcess(MF, OO);
+  if (PolarisBackend == "off")
+    return Marked;
+  bool Want = Marked || PolarisBackend == "all" ||
+              hasBackendAnnotation(MF.getFunction());
+  if (!Want)
+    return Marked;
+  if (!Is64) {
+    // i386 (ntdec port).  Liveness must be exact: it decides every scratch
+    // register and the flags.
+    const Function &F = MF.getFunction();
+    if (F.hasFnAttribute(Attribute::Naked) ||
+        !MF.getProperties().hasProperty(
+            MachineFunctionProperties::Property::TracksLiveness) ||
+        !MF.getProperties().hasProperty(
+            MachineFunctionProperties::Property::NoVRegs)) {
+      if (PolarisBackendReport)
+        errs() << "polaris-backend: " << MF.getName()
+               << ": skipped (naked or no liveness)\n";
+      return Marked;
+    }
+    RegList = RegList32;
+    if (!MFI->isCalleeSavedInfoValid()) {
+      // without the saved list, pristine registers cannot be told apart:
+      // only the caller-saved ones
+      RegList = {X86::AL, X86::AX, X86::EAX, X86::CL, X86::CX,
+                 X86::ECX, X86::DL, X86::DX, X86::EDX};
+    }
+    NSplits = 0;
+    size_t Before = 0;
+    for (MachineBasicBlock &MBB : MF)
+      Before += MBB.size();
+    process(MF, OO);
+    if (PolarisBackendReport) {
+      size_t After = 0;
+      for (MachineBasicBlock &MBB : MF)
+        After += MBB.size();
+      errs() << "polaris-backend: " << MF.getName() << ": " << Before
+             << " -> " << After << " instructions, " << NSplits
+             << " call/ret islands\n";
+    }
+    return true;
+  }
+
+  if (Marked || Want) {
+    RegList = RegList64; // the upstream list
     std::vector<MachineInstr *> Rets;
     /*for (MachineBasicBlock &MBB : MF) {
       for (MachineInstr &MI : MBB) {
