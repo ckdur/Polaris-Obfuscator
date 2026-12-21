@@ -13,6 +13,8 @@
 #include "llvm/Transforms/Obfuscation/LinearMBA.h"
 #include "llvm/Transforms/Obfuscation/MergeFunction.h"
 #include "llvm/Transforms/Obfuscation/Substitution.h"
+#include "llvm/Transforms/Obfuscation/Utils.h"
+#include <cstdlib>
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 using namespace llvm;
 using namespace polaris;
@@ -26,9 +28,10 @@ struct LowerSwitchWrapper : LowerSwitchPass {
 
 ModulePassManager buildObfuscationPipeline() {
   ModulePassManager MPM;
+  srand(polarisSeed());
 
   for (auto pass : Passes) {
-    errs() << pass << "\n";
+    // (upstream printed every pass name here)
     if (pass == "fla") {
       MPM.addPass(Flattening());
     } else if (pass == "gvenc") {

@@ -1,3 +1,4 @@
+#include <functional>
 #include "llvm/Transforms/Obfuscation/Flattening.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -345,13 +346,13 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
   ConstantInt *startVal = cast<ConstantInt>(ConstantInt::get(
       sw->getCondition()->getType(), startNum)); // Set the entry value
   new StoreInst(startVal, switchVar, newEntry->getTerminator());
-  errs() << "Put Block Into Switch\n";
+  // (upstream debug print removed)
   for (std::vector<BasicBlock *>::iterator b = origBB.begin();
        b != origBB.end(); b++) // Handle successors
   {
     BasicBlock *block = *b;
     if (block->getTerminator()->getNumSuccessors() == 1) {
-      errs() << "This block has 1 successor\n";
+      // (upstream debug print removed)
       BasicBlock *succ = block->getTerminator()->getSuccessor(0);
       ConstantInt *caseNum = sw->findCaseDest(succ);
       if (caseNum == NULL) {
@@ -364,7 +365,7 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
       new StoreInst(caseNum, switchVar, block);
       BranchInst::Create(loopEnd, block);
     } else if (block->getTerminator()->getNumSuccessors() == 2) {
-      errs() << "This block has 2 successors\n";
+      // (upstream debug print removed)
       BasicBlock *succTrue = block->getTerminator()->getSuccessor(0);
       BasicBlock *succFalse = block->getTerminator()->getSuccessor(1);
       ConstantInt *numTrue = sw->findCaseDest(succTrue);
@@ -400,7 +401,8 @@ PreservedAnalyses Flattening::run(Module &M, ModuleAnalysisManager &AM) {
     if (&f == updateFunc)
       continue;
     if (readAnnotate(f).find("flatten") != std::string::npos) {
-      doFlatten(&f, 0, updateFunc);
+      // upstream: seed 0 for every function (the same case numbers each time)
+      doFlatten(&f, (int)(polarisSeed() ^ (unsigned)std::hash<std::string>{}(f.getName().str())), updateFunc);
     }
   }
 

@@ -12,7 +12,7 @@ using namespace llvm;
 namespace polaris {
 PreservedAnalyses AliasAccess::run(Module &M, ModuleAnalysisManager &AM) {
   static_assert(BRANCH_NUM > 1);
-  srand(time(NULL));
+  srand(polarisSeed());
   std::vector<Function *> WorkList;
   for (Function &F : M) {
     WorkList.push_back(&F);

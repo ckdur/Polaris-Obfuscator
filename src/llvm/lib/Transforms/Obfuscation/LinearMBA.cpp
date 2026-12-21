@@ -95,7 +95,7 @@ void LinearMBA::randomSelectTerms(std::vector<LinearMBATerm> &SelectedTerms) {
     }
   }
   std::shuffle(Available.begin(), Available.end(),
-               std::mt19937{std::random_device{}()});
+               std::mt19937{(unsigned)rand()});
   int Num = 5 - (int)SelectedTerms.size();
   for (int i = 0; i < Num; i++) {
     LinearMBATerm NewTerm = {Available[i], 0};
@@ -126,7 +126,7 @@ Value *LinearMBA::buildLinearMBA(BinaryOperator *OriginalInsn,
                                  std::vector<LinearMBATerm> &Terms) {
   IRBuilder<> IRB(OriginalInsn);
   std::shuffle(Terms.begin(), Terms.end(),
-               std::mt19937{std::random_device{}()});
+               std::mt19937{(unsigned)rand()});
   bool NSW = OriginalInsn->hasNoSignedWrap();
   bool NUW = OriginalInsn->hasNoUnsignedWrap();
   Value *X = OriginalInsn->getOperand(0), *Y = OriginalInsn->getOperand(1);

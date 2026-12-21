@@ -5,6 +5,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Support/CommandLine.h"
 #include <algorithm>
 #include <ctime>
 #include <random>
@@ -38,6 +39,11 @@ std::string readAnnotate(Function &f) {
     }
   }
   return (annotation);
+}
+static cl::opt<unsigned> PolarisSeed("polaris-seed", cl::init(0), cl::Hidden,
+    cl::desc("Fixed seed for the obfuscation passes (0 = time based)"));
+unsigned polarisSeed() {
+  return PolarisSeed ? (unsigned)PolarisSeed : (unsigned)time(NULL);
 }
 uint64_t getRandomNumber() {
   return (((uint64_t)rand()) << 32) | ((uint64_t)rand());

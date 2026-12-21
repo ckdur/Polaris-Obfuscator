@@ -114,7 +114,10 @@ void GlobalsEncryption::process(Module &M) {
     Type *Ty = GV->getValueType();
     uint64_t Size = DL.getTypeAllocSize(Ty);
     if (Ty->isIntegerTy()) {
-      ConstantInt *CI = (ConstantInt *)GV->getInitializer();
+      ConstantInt *CI = dyn_cast<ConstantInt>(GV->getInitializer());
+      if (!CI || Size > 8) {
+        continue;
+      }
       uint64_t V = CI->getZExtValue();
       __obfu_globalenc_enc((uint8_t *)&V, (uint8_t *)&K, Size, KEY_LEN);
       GV->setInitializer(ConstantInt::get(Ty, V));
@@ -124,7 +127,12 @@ void GlobalsEncryption::process(Module &M) {
       if (!EleTy->isIntegerTy()) {
         continue;
       }
-      ConstantDataArray *CA = (ConstantDataArray *)GV->getInitializer();
+      // upstream cast blindly: a zeroinitializer or other aggregate made
+      // memcpy read garbage (crash).  Only plain data arrays are encrypted.
+      ConstantDataArray *CA = dyn_cast<ConstantDataArray>(GV->getInitializer());
+      if (!CA) {
+        continue;
+      }
       const char *Data = (const char *)CA->getRawDataValues().data();
       char *Tmp = new char[Size];
       memcpy(Tmp, Data, Size);
